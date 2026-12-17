@@ -1,0 +1,6 @@
+build/
+host/obj/
+host/vb_host
+vb.bin
+host/vb_host.exe
+CLAUDE.md

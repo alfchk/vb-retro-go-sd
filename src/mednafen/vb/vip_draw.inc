@@ -1,0 +1,465 @@
+#include "vb.h"
+
+#define BGM_AFFINE	0x2
+#define BGM_OBJ		0x3
+
+/* Draws one 8-pixel character row; transparent pixels keep what is there. */
+static INLINE void DrawCharRow(uint8 *target, uint8 row[2][256][4], uint32 pixels, unsigned hflip)
+{
+   uint32 a  = hflip ? (pixels >> 8) : (pixels & 0xFF);
+   uint32 b  = hflip ? (pixels & 0xFF) : (pixels >> 8);
+   uint32 t0, t1, v0, v1, m0, m1;
+
+   memcpy(&t0, target, 4);
+   memcpy(&t1, target + 4, 4);
+   memcpy(&v0, row[hflip][a], 4);
+   memcpy(&v1, row[hflip][b], 4);
+   memcpy(&m0, PLT_RowMask[hflip][a], 4);
+   memcpy(&m1, PLT_RowMask[hflip][b], 4);
+   t0 = (t0 & ~m0) | v0;
+   t1 = (t1 & ~m1) | v1;
+   memcpy(target, &t0, 4);
+   memcpy(target + 4, &t1, 4);
+}
+
+
+static void DrawBG(uint8 *target, uint16 RealY, bool lr, uint8 bgmap_base_raw, bool overplane, uint16 overplane_char, uint32 SourceX, uint32 SourceY, uint32 scx, uint32 scy, uint16 DestX, uint16 DestY, uint16 DestWidth, uint16 DestHeight)
+{
+ int x;
+ const uint16 *CHR16 = CHR_RAM;
+ const uint16 *BGMap = DRAM;
+ uint32 BGMap_Base = bgmap_base_raw << 12;
+ int32 start_x, final_x;
+ const uint32 bgsc_overplane = DRAM[overplane_char];
+ const uint32 BGMap_XCount = 1 << scx;
+ const uint32 BGMap_YCount = 1 << scy;
+ const uint32 SourceX_Size = 512 * BGMap_XCount;
+ const uint32 SourceY_Size = 512 * BGMap_YCount;
+ const uint32 SourceX_Mask = overplane ? 0x1FFF : (SourceX_Size - 1);
+ const uint32 SourceY_Mask = overplane ? 0x1FFF : (SourceY_Size - 1);
+
+ if((uint16)(RealY - DestY) > DestHeight)
+  return;
+
+ DestX = sign_10_to_s16(DestX);
+
+ if(DestX & 0x8000)
+  SourceX -= DestX;
+
+ start_x = (int16)DestX;
+ final_x = (int16)DestX + DestWidth;
+
+ if(start_x < 0)
+  start_x = 0;
+
+ if(final_x > 383)
+  final_x = 383;
+
+ if(start_x > final_x)
+  return;
+
+ /* Optimization: */
+ SourceY &= SourceY_Mask;
+ BGMap_Base |= (((SourceY >> 3) & 0x3F) * 0x40) | (((SourceY << 3) & ~0xFFF) << scx);
+
+ for(x = start_x; x <= final_x; x++)
+ {
+  unsigned int char_sub_y;
+  uint32 bgsc;
+  uint32 char_no;
+  uint32 palette_selector;
+  uint32 hflip_xor;
+  uint32 vflip_xor;
+
+  SourceX &= SourceX_Mask;
+
+  bgsc = bgsc_overplane;
+
+  if(SourceX < SourceX_Size && SourceY < SourceY_Size)
+   bgsc = BGMap[(BGMap_Base | ((SourceX << 3) & ~0xFFF) | ((SourceX >> 3) & 0x3F)) & 0xFFFF];
+
+  char_no = bgsc & 0x7FF;
+  palette_selector = bgsc >> 14;
+  hflip_xor = (bgsc & 0x2000) ? 7 : 0;
+  vflip_xor = (bgsc & 0x1000) ? 7 : 0;
+
+  char_sub_y = vflip_xor ^ (SourceY & 0x7);
+
+  if(!(SourceX & 7) && (x + 7) <= final_x)
+  {
+   uint32 pixels = CHR16[char_no * 8 + char_sub_y];
+
+   if(pixels)
+    DrawCharRow(target + x, GPLT_Row[palette_selector], pixels, (bgsc >> 13) & 1);
+
+   x += 7;
+   SourceX += 8;
+  }
+  else
+  {
+   unsigned int char_sub_x = hflip_xor ^ (SourceX & 0x7);
+   uint32 pixels = CHR16[char_no * 8 + char_sub_y];
+
+   if(!pixels)
+   {
+    /* Fully transparent row: skip to the next character. Nothing is
+     * written, so running past final_x only ends the loop. */
+    int32 n = 8 - (SourceX & 0x7);
+
+    x += n - 1;
+    SourceX += n;
+   }
+   else
+   {
+    uint8 pixel = (pixels >> (char_sub_x * 2)) & 0x3;
+
+    if(pixel)
+     target[x] = GPLT_Cache[palette_selector][pixel];
+    SourceX++;
+   }
+  }
+ }
+}
+
+static void DrawAffine(uint8 *target, uint16 RealY, bool lr, uint32 ParamBase, uint32 BGMap_Base, bool OverplaneMode, uint16 OverplaneChar, uint32 scx, uint32 scy,
+			uint16 DestX, uint16 DestY, uint16 DestWidth, uint16 DestHeight)
+{
+ const uint16 *CHR16 = CHR_RAM;
+ const uint16 *BGMap = DRAM;
+
+ const uint32 BGMap_XCount = 1 << scx;
+ const uint32 BGMap_YCount = 1 << scy;
+ const uint32 SourceX_Size = 512 * BGMap_XCount;
+ const uint32 SourceY_Size = 512 * BGMap_YCount;
+
+ /* Each parameter halfword wraps within DRAM on its own. */
+ const uint32 param_idx = ParamBase + 8 * (RealY - DestY);
+ int16 mx = DRAM[param_idx & 0xFFFF], mp = (ParallaxDisabled ? 0 : DRAM[(param_idx + 1) & 0xFFFF]), my = DRAM[(param_idx + 2) & 0xFFFF], dx = DRAM[(param_idx + 3) & 0xFFFF], dy = DRAM[(param_idx + 4) & 0xFFFF];
+
+ uint32 SourceX, SourceY;
+ uint32 SourceX_Mask, SourceY_Mask;
+
+ int32 start_x, final_x;
+ const uint32 bgsc_overplane = DRAM[OverplaneChar];
+
+
+ DestX = sign_10_to_s16(DestX);
+
+ if((uint16)(RealY - DestY) > DestHeight)
+  return;
+
+ SourceX = (uint32)(int32)mx << 6;
+ SourceY = (uint32)(int32)my << 6;
+
+ if(DestX & 0x8000)
+ {
+  SourceX += dx * (65536 - DestX);
+  SourceY += dy * (65536 - DestX);
+ }
+
+ if(mp >= 0 && lr)
+ {
+  SourceX += dx * mp;
+  SourceY += dy * mp;
+ }
+ else if(mp < 0 && !lr)
+ {
+  SourceX += dx * -mp;
+  SourceY += dy * -mp;
+ }
+
+ if(OverplaneMode)
+ {
+  SourceX_Mask = 0x3FFFFFF;
+  SourceY_Mask = 0x3FFFFFF;
+ }
+ else
+ {
+  SourceX_Mask = ((uint32)SourceX_Size << 9) - 1;
+  SourceY_Mask = ((uint32)SourceY_Size << 9) - 1;
+ }
+
+ start_x = (int16)DestX;
+ final_x = (int16)DestX + DestWidth;
+
+ if(start_x < 0)
+  start_x = 0;
+
+ if(final_x > 383)
+  final_x = 383;
+
+if(dy == 0)	/* Optimization for no rotation. */
+{
+ int x;
+ SourceY &= SourceY_Mask;
+
+ if(SourceY >= (SourceY_Size << 9))
+  return;
+
+ BGMap_Base |= (((SourceY >> 6) & ~0xFFF) << scx) | (((SourceY >> 12) & 0x3F) * 0x40);
+ for(x = start_x; x <= final_x; x++)
+ {
+  unsigned int char_sub_y;
+  unsigned int char_sub_x;
+  uint32 bgsc;
+  uint32 hflip_xor;
+  uint32 vflip_xor;
+  uint32 pixel = 0;
+
+  SourceX &= SourceX_Mask;
+
+  bgsc = bgsc_overplane;
+
+  if(SourceX < (SourceX_Size << 9))
+   bgsc = BGMap[(BGMap_Base | ((SourceX >> 6) & ~0xFFF) | ((SourceX >> 12) & 0x3F)) & 0xFFFF];
+
+  hflip_xor = ((int32)(bgsc << 18) >> 30) & 0xE;
+  vflip_xor = ((int32)(bgsc << 19) >> 31) & 0x7;
+
+  char_sub_y = vflip_xor ^ ((SourceY >> 9) & 0x7);
+  char_sub_x = hflip_xor ^ ((SourceX >> 8) & 0xE);
+
+  pixel = (CHR16[((bgsc & 0x7FF) * 8) | char_sub_y] >> char_sub_x) & 0x3;
+
+  if(pixel)
+   target[x] = GPLT_Cache[bgsc >> 14][pixel];
+
+  SourceX += dx;
+ }
+}
+else
+{
+ int x;
+ for(x = start_x; x <= final_x; x++)
+ {
+  uint32 bgsc;
+  uint32 char_no;
+  uint32 palette_selector;
+  uint32 hflip_xor;
+  uint32 vflip_xor;
+  uint8 pixel = 0;
+  unsigned int char_sub_y;
+  unsigned int char_sub_x;
+
+  SourceX &= SourceX_Mask;
+  SourceY &= SourceY_Mask;
+
+  bgsc = bgsc_overplane;
+
+  if(SourceX < (SourceX_Size << 9) && SourceY < (SourceY_Size << 9))
+  {
+   uint32 m_index = ((SourceX >> 6) & ~0xFFF) + (((SourceY >> 6) & ~0xFFF) << scx);
+   uint32 sub_index = ((SourceX >> 12) & 0x3F) + (((SourceY >> 12) & 0x3F) * 0x40);
+
+   bgsc = BGMap[(BGMap_Base | m_index | sub_index) & 0xFFFF];
+  }
+  char_no = bgsc & 0x7FF;
+  palette_selector = bgsc >> 14;
+  hflip_xor = bgsc & 0x2000 ? 7 : 0;
+  vflip_xor = bgsc & 0x1000 ? 7 : 0;
+
+  char_sub_y = vflip_xor ^ ((SourceY >> 9) & 0x7);
+  char_sub_x = hflip_xor ^ ((SourceX >> 9) & 0x7);
+
+  pixel = (CHR16[char_no * 8 + char_sub_y] >> (char_sub_x * 2)) & 0x3;
+
+  if(pixel)
+   target[x] = GPLT_Cache[palette_selector][pixel];
+
+  SourceX += dx;
+  SourceY += dy;
+ }
+}
+}
+
+static int obj_search_which;
+
+/* vb-retro-go-sd : les sprites du groupe qui touchent le bloc (8 lignes à partir
+ * de Y0), dans l'ordre de parcours d'origine. La mémoire ne change pas pendant
+ * le dessin d'un bloc, donc chaque ligne parcourt cette liste au lieu des
+ * 1024 entrées. Un sprite fait 8 lignes : il touche le bloc si
+ * d = (Y0 - jy) & 0xFF vaut 0..7 ou 249..255. */
+static uint16 obj_list[1024];
+static int obj_list_n;
+
+static void OBJ_ListBlock(uint16 Y0)
+{
+ int32 oam = SPT[obj_search_which];
+ const int32 end_oam = obj_search_which ? SPT[obj_search_which - 1] : 1023;
+
+ obj_list_n = 0;
+ do
+ {
+  const uint32 d = (Y0 - DRAM[(0x1E000 + (oam * 8) + 4) >> 1]) & 0xFF;
+  if(d < 8 || d > 248)
+   obj_list[obj_list_n++] = oam;
+ } while( (oam = (oam - 1) & 1023) != end_oam);
+}
+
+static void DrawOBJ(uint8 *fb[2], uint16 Y, bool lron[2])
+{
+ int32 oam;
+ const uint16 *CHR16 = CHR_RAM;
+ int i;
+
+ for(i = 0; i < obj_list_n; i++)
+ {
+  int lr;
+  uint32 pixels_save;
+  uint32 char_no;
+  uint32 jx, jp;
+  uint32 palette_selector;
+  uint32 vflip_xor;
+  uint32 char_sub_y;
+  bool jlron[2];
+  const uint16 *oam_ptr;
+  oam = obj_list[i];
+  oam_ptr = &DRAM[(0x1E000 + (oam * 8)) >> 1];
+  const uint32 jy = oam_ptr[2];
+  const uint32 tile_y = (Y - jy) & 0xFF;
+
+  if(tile_y >= 8)
+   continue;
+
+  jx = oam_ptr[0];
+  jp = ParallaxDisabled ? 0 : (oam_ptr[1] & 0x3FFF);
+  palette_selector = oam_ptr[3] >> 14;
+  vflip_xor = (oam_ptr[3] & 0x1000) ? 7 : 0;
+  char_sub_y = vflip_xor ^ tile_y;
+  jlron[0] = (bool)(oam_ptr[1] & 0x8000);
+  jlron[1] = (bool)(oam_ptr[1] & 0x4000);
+  char_no = oam_ptr[3] & 0x7FF;
+  pixels_save = CHR16[char_no * 8 + char_sub_y];
+
+  if(!pixels_save)
+   continue;
+
+  for(lr = 0; lr < 2; lr++)
+  {
+   int32 x;
+   if(!(jlron[lr] & lron[lr]))
+    continue;
+
+   x = sign_x_to_s32(10, (jx + (lr ? jp : -jp))); /* It may actually be 9, TODO? */
+
+   if(x >= -7 && x < 384)	/* Make sure we always keep the pitch of our 384x8 buffer large enough(with padding before and after the visible space) */
+    DrawCharRow(&fb[lr][x], JPLT_Row[palette_selector], pixels_save, (oam_ptr[3] >> 13) & 1);
+  }
+ }
+
+}
+
+
+/* hidden: the eye not to draw (vb-retro-go-sd), or -1 */
+void VIP_DrawBlock(uint8 block_no, uint8 *fb_l, uint8 *fb_r, int hidden)
+{
+ int y, world, lr;
+ for( y = 0; y < 8; y++)
+ {
+  if(hidden != 0)
+   memset(fb_l + y * 512, BKCOL, 384);
+  if(hidden != 1)
+   memset(fb_r + y * 512, BKCOL, 384);
+ }
+
+ obj_search_which = 3;
+
+ for(world = 31; world >= 0; world--)
+ {
+  const uint16 *world_ptr = &DRAM[(0x1D800 + world * 0x20) >> 1];
+
+  uint32 bgmap_base = world_ptr[0] & 0xF;
+  bool end = world_ptr[0] & 0x40;
+  bool over = world_ptr[0] & 0x80;
+  uint32 scy = (world_ptr[0] >> 8) & 3;
+  uint32 scx = (world_ptr[0] >> 10) & 3;
+  uint32 bgm = (world_ptr[0] >> 12) & 3;
+  bool lron[2];
+
+  uint16 gx = sign_11_to_s16(world_ptr[1]);
+  uint16 gp = ParallaxDisabled ? 0 : sign_9_to_s16(world_ptr[2]);
+  uint16 gy = sign_11_to_s16(world_ptr[3]);
+  uint16 mx = world_ptr[4];
+  uint16 mp = ParallaxDisabled ? 0 : sign_9_to_s16(world_ptr[5]);
+  uint16 my = world_ptr[6];
+  uint16 window_width = sign_11_to_s16(world_ptr[7]);
+  uint16 window_height = (world_ptr[8] & 0x3FF);
+  /* PARAM_BASE is a halfword address into DRAM. Affine parameter elements are
+   * 8 halfwords (16 bytes) each and HBias elements are 2 halfwords (4 bytes),
+   * so only the low 3 bits are insignificant for affine and none are for HBias.
+   * Masking off 4 bits forced a 32-byte alignment the hardware does not impose,
+   * which collapsed every odd-numbered 16-byte parameter slot onto its even
+   * neighbour and rendered such worlds one row out of step. Dragon Hopper
+   * double-buffers and animates its affine parameter tables across bases like
+   * 0x93a0/0x93a8, so the tower layer snapped back and forth by a row between
+   * frames while the camera moved. */
+  uint32 param_base = world_ptr[9];
+  uint16 overplane_char = world_ptr[10];
+
+  if(end)
+   break;
+
+  lron[0] = (bool)(world_ptr[0] & 0x8000);
+  lron[1] = (bool)(world_ptr[0] & 0x4000);
+  if(hidden >= 0)
+   lron[hidden] = false;
+
+  if(bgm == BGM_OBJ)
+   OBJ_ListBlock(block_no * 8);
+
+  for(y = 0; y < 8; y++)
+  {
+   uint8 *fb[2];
+
+   fb[0] = &fb_l[y * 512];
+   fb[1] = &fb_r[y * 512];
+
+   if(bgm == BGM_OBJ)
+    DrawOBJ(fb, (block_no * 8) + y, lron);
+   else if(bgm == BGM_AFFINE)
+   {
+    for(lr = 0; lr < 2; lr++)
+    {
+     if(lron[lr])
+     {
+      DrawAffine(fb[lr], (block_no * 8) + y, lr, param_base, bgmap_base * 4096, over, overplane_char, scx, scy,
+                        gx + (lr ? gp : -gp), gy, window_width, window_height);
+     }
+    }
+   }
+   else
+   for(lr = 0; lr < 2; lr++)
+   {
+    uint16 srcX, srcY;
+    uint16 RealY = (block_no * 8) + y;
+    uint16 DestX;
+    uint16 DestY;
+
+    srcX = mx + (lr ? mp : -mp);
+    srcY = my + (RealY - gy);
+
+    DestX = gx + (lr ? gp : -gp);
+    DestY = gy;
+
+    if(lron[lr])
+    {
+     if(bgm == 1)	/* HBias */
+      /* The VIP forms HOFSTR's address by OR-ing HOFSTL's with 2, so an odd
+       * PARAM_BASE (byte address not divisible by 4) feeds HOFSTL to both eyes.
+       * Now that param_base is no longer forced even, OR rather than add.
+       * Identical to the previous expression for every even base. */
+      srcX += (int16)DRAM[((param_base + ((RealY - DestY) * 2)) | lr) & 0xFFFF];
+
+     DrawBG(fb[lr], RealY, lr, bgmap_base, over, overplane_char, (int32)(int16)srcX, (int32)(int16)srcY, scx, scy, DestX, DestY, window_width, window_height);
+    }
+   }
+  }
+
+  if(bgm == BGM_OBJ)
+   if(obj_search_which)
+    obj_search_which--;
+
+ }
+
+
+}
