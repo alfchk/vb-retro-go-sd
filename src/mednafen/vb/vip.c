@@ -1113,7 +1113,7 @@ static INLINE void CopyFBColumnToTarget_Anaglyph_BASE(const bool DisplayActive_a
 #ifdef VB_GW
 /* vb-retro-go-sd: the left eye, one byte a pixel, its shade (0-3): the
  * console shows it through its palette (VIP_GetBrightness). 320 wide: one
- * column in six left out. pixels NULL: no picture (a skipped frame). */
+ * column in six merged into the one before (the brighter pixel stays). pixels NULL: no picture (a skipped frame). */
 void VIP_SetGWOutput(uint8 *pixels, int32 pitch, int32 width)
 {
    gw_pixels        = pixels;
@@ -1143,7 +1143,25 @@ static void CopyFBColumnToTarget_GW(void)
    if(gw_width == 320)
    {
       if(col % 6 == 5)
+      {
+         /* une colonne sur six est fusionnée avec la précédente (déjà écrite) :
+          * le pixel le plus clair des deux reste, pour qu'un trait d'un pixel de
+          * large (le texte) ne disparaisse pas */
+         if(DisplayActive)
+         {
+            const uint8 *fb_source = &FB[DisplayFB][VB3DReverse][64 * Column];
+            int y, k;
+            t = gw_pixels + col - col / 6 - 1;
+            for(y = 56; y; y--)
+            {
+               uint32 bits = *fb_source++;
+               for(k = 0; k < 4; k++, bits >>= 2, t += gw_pitch)
+                  if((bits & 3) > *t)
+                     *t = bits & 3;
+            }
+         }
          return;
+      }
       col -= col / 6;
    }
    t = gw_pixels + col;
