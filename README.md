@@ -1,48 +1,60 @@
-# Virtual Boy pour la Game & Watch (Retro-Go SD) — en cours
+# Virtual Boy for the Game & Watch (Retro-Go SD)
 
-Un core Virtual Boy pour Retro-Go SD, basé sur Beetle VB (Mednafen).
-Première version : l'émulation est complète mais le processeur du Virtual Boy
-(NEC V810) est encore interprété. La vitesse dépendra du jeu ; le recompilateur
-V810 → Thumb-2 viendra ensuite.
+A Virtual Boy core for Retro-Go SD, based on Beetle VB (Mednafen).
+The Virtual Boy's NEC V810 CPU runs through a recompiler that translates it to
+Thumb-2 code, with exactly the same results as the original interpreter.
+All 26 tested games run at full speed on the console.
 
-## Utilisation
+## Usage
 
-- **Le core :** `vb.bin` dans `/cores/`.
-- **Les jeux :** `.vb` dans `/roms/vb/`. Pas de BIOS : le Virtual Boy n'en a pas.
-- **L'écran :** l'œil gauche, en rouge comme sur la console, réduit de 384 à
-  320 pixels de large (une colonne sur six est retirée).
-- **Les boutons :**
-  - la croix est la croix gauche du Virtual Boy ;
-  - A et B sont A et B ;
-  - GAME est START, TIME est SELECT ;
-  - sur la console Zelda, START et SELECT sont les gâchettes R et L.
-  - La croix droite n'est pas encore accessible.
-- **Les sauvegardes :** la RAM de la cartouche va dans `/data/vb/<jeu>.sav`,
-  une seconde après que le jeu l'a modifiée.
-- **Les états de Retro-Go** (Save & Continue, Reload…) sont gérés.
-- **Le menu :** « Reset », et « Speed » : la vitesse sur les deux dernières
-  secondes (100 % = pleine vitesse).
+- **The core:** `vb.bin` in `/cores/`.
+- **The games:** `.vb` files in `/roms/vb/`. No BIOS needed: the Virtual Boy has none.
+- **The screen:** the left eye, in red as on the original console, scaled from
+  384 to 320 pixels wide. One column in six is merged into the previous one
+  (the brighter pixel is kept), so one-pixel-wide lines are not lost.
+- **The buttons:**
+  - the D-pad is the Virtual Boy's left D-pad;
+  - A and B are A and B;
+  - GAME is START, TIME is SELECT;
+  - on the Zelda console, START and SELECT are the R and L triggers.
+  - The right D-pad is not mapped yet.
+- **Saves:** the cartridge RAM goes to `/data/vb/<game>.sav` once it has stayed
+  unchanged for a second (at most once a minute while a game keeps changing it),
+  and when leaving the game.
+- **Retro-Go states** (Save & Continue, Reload…) are supported.
+- **The menu:** "Reset", and "Speed": the speed over the last two seconds
+  (100 % = full speed).
 
-## Compilation
+## Speed
 
-    make            # vb.bin (arm-none-eabi-gcc dans le PATH)
-    make host       # host/vb_host : la même machine sur PC
+- **V810 recompiler** (`src/mednafen/hw_cpu/v810/v810_rec.cpp`): hot code is
+  compiled to Thumb-2 into the free ITCM, with exact cycle timing; cold code and
+  unsupported instructions go through the interpreter.
+- **Fewer events:** the VIP and the timer only stop the CPU when something the
+  game can see changes, instead of every screen column (50 times fewer events).
+- **Drawing:** only the eye shown on the screen is drawn (both eyes again as soon
+  as a game reads back the hidden one); sprites are sorted once per 8-line block.
+- **Direct access** from compiled code to the VIP's DRAM and character memory.
 
-`host/vb_host jeu.vb dossier "300 600" [384|320] [images où appuyer sur START...]`
-écrit l'œil gauche aux images demandées (PGM) et le son (WAV).
+On the PC and in QEMU, pictures and sound are identical to the original
+Beetle VB for all 26 tested games.
 
-## D'où vient le code
+## Building
 
-- `src/mednafen/` : Beetle VB (libretro/beetle-vb-libretro, commit 3d8052c),
-  GPL v2 (voir `COPYING`). Modifications marquées `vb-retro-go-sd` / `VB_GW` :
-  carte mémoire du V810 réduite à 27 bits d'adresse (8 Ko au lieu de 256 Ko),
-  ROM utilisée là où elle est (dans la flash), sortie 8 bits pour l'écran de la
-  console, plus d'anaglyphe (260 Ko de tables), états écrits directement dans
-  le fichier.
-- `src/vb_machine.cpp` : le `libretro.cpp` de Beetle VB sans libretro.
-- `src/main_vb.c` : la partie console.
-- `sdk/` : le SDK de megacd-retro-go-sd (voir `SDK_VERSION`).
+    make            # vb.bin (arm-none-eabi-gcc in the PATH)
+    make host       # host/vb_host: the same machine on the PC
 
-Sur PC, l'émulation donne exactement les mêmes images que Beetle VB (une image
-de décalage : la console affiche l'image pendant que la suivante est calculée).
-Seule la luminosité peut différer pendant un fondu.
+`host/vb_host game.vb folder "300 600" [384|320] [frames where START is pressed...]`
+writes the left eye at the requested frames (PGM) and the sound (WAV).
+
+## Where the code comes from
+
+- `src/mednafen/`: Beetle VB (libretro/beetle-vb-libretro, commit 3d8052c),
+  GPL v2 (see `COPYING`). Changes are marked `vb-retro-go-sd` / `VB_GW`:
+  the V810 memory map reduced to 27 address bits (8 KB instead of 256 KB),
+  the ROM used in place (in flash), 8-bit output for the console's screen,
+  no anaglyph (260 KB of tables), states written directly to the file,
+  plus the recompiler and the speed changes above.
+- `src/vb_machine.cpp`: Beetle VB's `libretro.cpp` without libretro.
+- `src/main_vb.c`: the console side.
+- `sdk/`: the megacd-retro-go-sd SDK (see `SDK_VERSION`).
